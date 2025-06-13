@@ -1,0 +1,6 @@
+aiolimiter==1.2.1
+openai==1.63.2
+ray==2.42.0
+torch==2.5.1
+tqdm==4.67.1
+vllm==0.7.2
