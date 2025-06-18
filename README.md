@@ -1,7 +1,7 @@
 # TestCase-Eval
 
 <p align="center">
-    🤗 <a href="https://huggingface.co/TestCase-Eval">Hugging Face</a>&nbsp&nbsp | &nbsp&nbsp📄 <a href="https://arxiv.org/abs/.....">arXiv (upcoming)</a>
+    🤗 <a href="https://huggingface.co/TestCase-Eval">Hugging Face</a>&nbsp&nbsp | &nbsp&nbsp📄 <a href="https://arxiv.org/abs/2506.12278">arXiv</a>
 </p>
 
 ## 📝 Abstract
@@ -58,7 +58,13 @@ bash scripts/run_eval.sh
 If you find TestCase-Eval useful in your research, please cite our paper:
 
 ```bibtex
-
-```
-
+@misc{yang2025llmsgeneratehighqualitytest,
+      title={Can LLMs Generate High-Quality Test Cases for Algorithm Problems? TestCase-Eval: A Systematic Evaluation of Fault Coverage and Exposure}, 
+      author={Zheyuan Yang and Zexi Kuang and Xue Xia and Yilun Zhao},
+      year={2025},
+      eprint={2506.12278},
+      archivePrefix={arXiv},
+      primaryClass={cs.SE},
+      url={https://arxiv.org/abs/2506.12278}, 
+}
 ```
