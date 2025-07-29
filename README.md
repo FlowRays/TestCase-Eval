@@ -26,8 +26,8 @@ The dataset is available on [Hugging Face](https://huggingface.co/TestCase-Eval)
 - [**submission_log**](https://huggingface.co/datasets/TestCase-Eval/submission_log): Complete history of 13.1M user-submitted incorrect solutions for 500 problems, including error types, the test case index where the error occurred, and programming language
 - [**submission_all**](https://huggingface.co/datasets/TestCase-Eval/submission_all): Complete dataset with 118,611 human-written incorrect solutions (averaging 237 per problem) used in Task 1 (Fault Coverage Task)
 - [**submission_lite**](https://huggingface.co/datasets/TestCase-Eval/submission_lite): Proportionally sampled subset with 10,000 human-written incorrect solutions (averaging 20 per problem) used in Task 2 (Fault Exposure Task)
-- [**TestCase-Eval-Task1**](https://huggingface.co/datasets/Raywithyou/TestCase-Eval-Task1): Prompts for the Fault Coverage task.
-- [**TestCase-Eval-Task2**](https://huggingface.co/datasets/Raywithyou/TestCase-Eval-Task2): Prompts for the Fault Exposure task.
+- [**TestCase-Eval-Task1**](https://huggingface.co/datasets/Raywithyou/TestCase-Eval-Task1): Prompts for the Fault Coverage task with chain-of-thought prompt.
+- [**TestCase-Eval-Task2**](https://huggingface.co/datasets/Raywithyou/TestCase-Eval-Task2): Prompts for the Fault Exposure task with chain-of-thought prompt.
 - [**TestCase-Eval-Task1-DO**](https://huggingface.co/datasets/Raywithyou/TestCase-Eval-Task1-DO): Prompts for the Fault Coverage task with direct-output prompt.
 - [**TestCase-Eval-Task2-DO**](https://huggingface.co/datasets/Raywithyou/TestCase-Eval-Task2-DO): Prompts for the Fault Exposure task with direct-output prompt.
 
