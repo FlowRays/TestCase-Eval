@@ -1,226 +1,328 @@
-import os
 import json
-import sys
-import argparse
+import os
+import asyncio
+import aiofiles
 import time
-from utils.api_inference import generate_response_api
-from utils.vllm_inference import init_vllm_model, delete_vllm_model, generate_response_vllm
-from utils.constant import *
+import datetime
+from pathlib import Path
+from datasets import load_dataset
+from openai import AsyncAzureOpenAI
+import argparse
 
-def save_time(start_time, end_time, duration, args):
-    time_data_path = "generate_time_data.json"
-    new_entry = {
-        "start_time": start_time,
-        "end_time": end_time,
-        "duration_second": duration,
-        "duration_minute": duration / 60,
-        "file_name": os.path.basename(__file__),
-        "command_line_args": vars(args)
+client = AsyncAzureOpenAI(
+)
+
+# concurrent control parameter
+MAX_CONCURRENT = 50
+
+# runtime control
+MAX_RUNTIME_MINUTES = 600
+program_start_time = time.time()
+stop_event = asyncio.Event()
+
+# statistics variable
+processed_count = 0
+error_count = 0
+
+async def check_runtime():
+    while True:
+        current_runtime_minutes = (time.time() - program_start_time) / 60
+        if current_runtime_minutes >= MAX_RUNTIME_MINUTES:
+            print(f"Reach the maximum runtime {MAX_RUNTIME_MINUTES} minutes, stop all new requests")
+            stop_event.set()
+            break
+        await asyncio.sleep(10)
+
+async def generate_response(messages, model_name, semaphore):
+    global processed_count, error_count
+    
+    if stop_event.is_set():
+        return "ERROR"
+    
+    async with semaphore:
+        if stop_event.is_set():
+            return "ERROR"
+        
+        try:
+            response = await client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                max_tokens=2048,
+                temperature=1.0
+            )
+            
+            processed_count += 1
+            return response.choices[0].message.content
+                
+        except Exception as e:
+            error_count += 1
+            error_type = type(e).__name__
+            
+            if "Content Exists Risk" in str(e):
+                print("Content Exists Risk. Skipping.")
+            else:
+                print(f"Error ({error_type}): {e}")
+            
+            return "ERROR"
+
+def create_extra_info_key(extra_info):
+    if not extra_info:
+        return None
+    
+    key_fields = []
+    
+    if 'problem_id' in extra_info:
+        key_fields.append(extra_info['problem_id'])
+    
+    if 'submission_id' in extra_info:
+        key_fields.append(str(extra_info['submission_id']))
+    
+    if 'task_type' in extra_info:
+        key_fields.append(extra_info['task_type'])
+    
+    return '|'.join(key_fields) if key_fields else None
+
+
+def load_existing_records(jsonl_file):
+    existing_records = {}
+    
+    if os.path.exists(jsonl_file):
+        try:
+            with open(jsonl_file, 'r', encoding='utf-8') as f:
+                for line_num, line in enumerate(f, 1):
+                    if line.strip():
+                        try:
+                            record = json.loads(line.strip())
+                            if 'extra_info' in record and record['extra_info']:
+                                key = create_extra_info_key(record['extra_info'])
+                                if key:
+                                    responses_count = len(record.get('responses', []))
+                                    existing_records[key] = responses_count
+                        except json.JSONDecodeError as e:
+                            print(f"Line {line_num} JSON parsing error: {e}")
+                            continue
+            print(f"Read {len(existing_records)} existing records")
+            for key, count in existing_records.items():
+                print(f"  {key}: {count} responses")
+        except Exception as e:
+            print(f"Error reading existing jsonl file: {e}")
+    
+    return existing_records
+
+
+async def process_dataset(dataset_name, task_id, model_name, num_generations):
+    global processed_count, error_count
+    processed_count = 0
+    error_count = 0
+    
+    print(f"Start processing dataset: {dataset_name}, task: task{task_id}, model: {model_name}")
+    
+    try:
+        dataset = load_dataset(dataset_name, split="train")
+        print(f"Dataset loaded successfully, {len(dataset)} records")
+    except Exception as e:
+        print(f"Failed to load dataset: {e}")
+        return
+    
+    output_dir = f"results/{model_name}"
+    os.makedirs(output_dir, exist_ok=True)
+    output_file = os.path.join(output_dir, f"task{task_id}_gen.jsonl")
+    
+    existing_records = load_existing_records(output_file)
+    
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT)
+    
+    runtime_check_task = asyncio.create_task(check_runtime())
+    
+    successful_records = 0
+    
+    all_tasks = []
+    record_task_mapping = []
+    
+    for idx, record in enumerate(dataset):
+        if stop_event.is_set():
+            break
+            
+        extra_info = record.get('extra_info')
+        existing_count = 0
+        existing_responses = []
+        
+        if extra_info:
+            record_key = create_extra_info_key(extra_info)
+            if record_key and record_key in existing_records:
+                existing_count = existing_records[record_key]
+                if existing_count >= num_generations:
+                    continue
+                if os.path.exists(output_file):
+                    with open(output_file, 'r', encoding='utf-8') as f:
+                        for line in f:
+                            if line.strip():
+                                try:
+                                    existing_record = json.loads(line.strip())
+                                    if (existing_record.get('extra_info') and 
+                                        create_extra_info_key(existing_record['extra_info']) == record_key):
+                                        existing_responses = existing_record.get('responses', [])
+                                        break
+                                except json.JSONDecodeError:
+                                    continue
+        
+        remaining_generations = num_generations - existing_count
+        if remaining_generations <= 0:
+            continue
+            
+        print(f"Record {idx}: {existing_count} responses, {remaining_generations} more to generate")
+        
+        prompt = record['prompt']
+        
+        record_tasks = []
+        for gen_idx in range(remaining_generations):
+            task = asyncio.create_task(
+                generate_response(prompt, model_name, semaphore)
+            )
+            all_tasks.append(task)
+            record_tasks.append(len(all_tasks) - 1)
+        
+        record_task_mapping.append({
+            'record': record,
+            'record_idx': idx,
+            'task_indices': record_tasks,
+            'existing_responses': existing_responses,
+            'existing_count': existing_count
+        })
+    
+    if len(all_tasks) == 0:
+        print("No records to process")
+        return
+
+    print(f"Prepare to execute {len(all_tasks)} API calls")
+    
+    all_responses = await asyncio.gather(*all_tasks)
+    
+    all_existing_records = []
+    processed_keys = set()
+    
+    if os.path.exists(output_file):
+        with open(output_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                if line.strip():
+                    try:
+                        existing_record = json.loads(line.strip())
+                        all_existing_records.append(existing_record)
+                    except json.JSONDecodeError:
+                        continue
+    
+    for mapping in record_task_mapping:
+        if stop_event.is_set():
+            break
+            
+        record = mapping['record']
+        idx = mapping['record_idx']
+        task_indices = mapping['task_indices']
+        existing_responses = mapping['existing_responses']
+        existing_count = mapping['existing_count']
+        
+        try:
+            new_responses = [all_responses[i] for i in task_indices]
+            
+            valid_new_responses = [resp for resp in new_responses if resp != "ERROR"]
+            
+            if not valid_new_responses and existing_count == 0:
+                print(f"Record {idx} all generations failed, skip")
+                continue
+            
+            all_responses_for_record = existing_responses + valid_new_responses
+            
+            output_record = dict(record)
+            output_record['responses'] = all_responses_for_record
+            
+            extra_info = record.get('extra_info')
+            if extra_info:
+                record_key = create_extra_info_key(extra_info)
+                if record_key:
+                    processed_keys.add(record_key)
+            
+            if existing_count > 0:
+                all_existing_records = [
+                    r for r in all_existing_records 
+                    if not (r.get('extra_info') and 
+                           create_extra_info_key(r['extra_info']) == record_key)
+                ]
+            
+            all_existing_records.append(output_record)
+            
+            successful_records += 1
+            
+            print(f"Record {idx}: {len(all_responses_for_record)} responses")
+            
+            if successful_records % 10 == 0:
+                current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                elapsed = time.time() - program_start_time
+                print(f"[{model_name}] [{current_time}] [elapsed: {elapsed:.2f}s] {successful_records} records processed")
+                
+        except Exception as e:
+            print(f"Error processing record {idx}: {e}")
+            continue
+    
+    async with aiofiles.open(output_file, 'w', encoding='utf-8') as f:
+        for record in all_existing_records:
+            await f.write(json.dumps(record, ensure_ascii=False) + '\n')
+
+    
+    runtime_check_task.cancel()
+    try:
+        await runtime_check_task
+    except asyncio.CancelledError:
+        pass
+    
+    total_runtime = (time.time() - program_start_time) / 60
+    print(f"Task completed, total runtime: {total_runtime:.2f} minutes")
+    print(f"End time: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"{successful_records} records processed, saved to {output_file}")
+    print(f"Success: {processed_count}, Error: {error_count}")
+
+async def main():
+    parser = argparse.ArgumentParser(description="Generate test case responses")
+    parser.add_argument("--model", type=str, required=True, help="Model name")
+    parser.add_argument("--task", type=int, choices=[1, 2], help="Task ID (1 or 2)")
+    parser.add_argument("--all", action="store_true", help="Process all tasks")
+    
+    args = parser.parse_args()
+    
+    datasets_config = {
+        1: {
+            "name": "Raywithyou/TestCase-Eval-Task1", # or Raywithyou/TestCase-Eval-Task1-DO (DO: direct-output prompt)
+            "num_generations": 20
+        },
+        2: {
+            "name": "Raywithyou/TestCase-Eval-Task2", # or Raywithyou/TestCase-Eval-Task2-DO (DO: direct-output prompt)
+            "num_generations": 1
+        }
     }
-
-    if os.path.exists(time_data_path):
-        with open(time_data_path, "r", encoding="utf-8") as f:
-            time_data = json.load(f)
+    
+    if args.all:
+        for task_id, config in datasets_config.items():
+            print(f"\n{'='*60}")
+            print(f"Start processing task {task_id}")
+            print(f"{'='*60}")
+            
+            await process_dataset(
+                config["name"], 
+                task_id, 
+                args.model, 
+                config["num_generations"]
+            )
     else:
-        time_data = []
-
-    time_data.append(new_entry)
-
-    with open(time_data_path, "w", encoding="utf-8") as f:
-        json.dump(time_data, f, indent=4, ensure_ascii=False)
-
-def remove_code_block_markers(response):
-    if response is None:
-        return 'Generation failed.'
-    if response.startswith("```plaintext"):
-        response = response[len("```plaintext"):].lstrip()
-    elif response.startswith("```"):
-        response = response[len("```"):].lstrip()
-    
-    if response.endswith("```"):
-        response = response[:-len("```")].rstrip()
-    
-    return response
+        if args.task is None:
+            print("Please specify --task or use --all parameter")
+            return
+            
+        config = datasets_config[args.task]
+        await process_dataset(
+            config["name"], 
+            args.task, 
+            args.model, 
+            config["num_generations"]
+        )
 
 if __name__ == "__main__":
-    start_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-    start = time.time()
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--model", type=str, required=True)
-    parser.add_argument("--task", type=int, default=1)
-    parser.add_argument("--api", action="store_true")
-    parser.add_argument("--prompt", type=str, default="cot")
-    parser.add_argument("--n", type=int, default=1)
-    parser.add_argument("--input_dir", type=str, default="dataset")
-    parser.add_argument("--output_dir", type=str, default="outputs")
-    parser.add_argument("--model_local_path", type=str, default=None)
-
-    args = parser.parse_args()
-
-    model_name = args.model
-    task_id = args.task
-    n = args.n
-
-    try:
-        prompt_template = prompt_dict[f'task{task_id}'][args.prompt]
-    except KeyError:
-        print("Invalid prompt")
-        sys.exit(1)
-
-    problem_path = os.path.join(args.input_dir, "problem.json")
-    problems = json.load(open(problem_path, "r", encoding="utf-8"))
-
-    os.makedirs(args.output_dir, exist_ok=True)
-    output_name = model_name.split("/")[-1] + '_' + args.prompt
-    output_model_dir = os.path.join(args.output_dir, output_name)
-    os.makedirs(output_model_dir, exist_ok=True)
-    task_dir = os.path.join(output_model_dir, f"task{task_id}")
-    os.makedirs(task_dir, exist_ok=True)
-
-    if task_id == 1:
-        print(f"=========Running {model_name} for task1=========\n")
-
-        response_path = os.path.join(task_dir, "response.json")
-
-        if os.path.exists(response_path):
-            response_data = json.load(open(response_path, "r", encoding="utf-8"))
-        else:
-            response_data = {}
-
-        queries = {}
-        for problem_id, problem_description in problems.items():
-            if problem_id in response_data:
-                continue
-            queries[problem_id] = {
-                "problem_description": problem_description
-            }
-
-        if queries != {}:
-            if args.api:
-                responses = generate_response_api(model_name, prompt_template, queries, n)
-            else:
-                vllm_model = init_vllm_model(model_name, args.model_local_path)
-                responses = generate_response_vllm(vllm_model, model_name, prompt_template, queries, n)
-                delete_vllm_model(vllm_model)
-            
-            for problem_id, response in responses.items():
-                response_data[problem_id] = response
-            
-            json.dump(response_data, open(response_path, "w", encoding="utf-8"), indent=4, ensure_ascii=False)
-
-        print("Generating process of task1 completed.")
-
-        print(f"=========Extracting {model_name} for task1=========\n")
-
-        test_path = os.path.join(task_dir, "test.json")
-
-        if os.path.exists(test_path):
-            test_data = json.load(open(test_path, "r", encoding="utf-8"))
-        else:
-            test_data = {}
-        
-        queries = {}
-        for problem_id, llm_responses in response_data.items():
-            if problem_id in test_data:
-                continue
-            for i in range(len(llm_responses)):
-                queries[(problem_id, i)] = {
-                    "llm_response": llm_responses[i]
-                }
-
-        if queries != {}:
-            responses = generate_response_api(EXTRACT_MODEL, EXTRACT_PROMPT, queries)
-
-            for (problem_id, i), response in responses.items():
-                if problem_id not in test_data:
-                    test_data[problem_id] = [''] * n
-                
-                test_data[problem_id][i] = remove_code_block_markers(response)
-            
-            for problem_id, responses in test_data.items():
-                test_inputs = []
-                for response in responses:
-                    if response not in test_inputs:
-                        test_inputs.append(response)
-                test_data[problem_id] = test_inputs
-
-            json.dump(test_data, open(test_path, "w", encoding="utf-8"), indent=4, ensure_ascii=False)
-
-        print("Extraction process of task1 completed.")
-    else:
-        print(f"=========Running {model_name} for task2=========\n")
-
-        submission_dir = os.path.join(args.input_dir, "submission")
-
-        response_path = os.path.join(task_dir, "response.json")
-
-        if os.path.exists(response_path):
-            response_data = json.load(open(response_path, "r", encoding="utf-8"))
-        else:
-            response_data = {}
-        
-        queries = {}
-        for problem_id, problem_description in problems.items():
-            submission_path = os.path.join(submission_dir, f"{problem_id}.json")
-            submissions = json.load(open(submission_path, "r", encoding="utf-8"))
-            for submission in submissions["wrong_submissions"]:
-                if problem_id in response_data and str(submission["id"]) in response_data[problem_id]:
-                    continue
-                queries[(problem_id, str(submission["id"]))] = {
-                    "problem_description": problem_description,
-                    "buggy_code": submission["source"]
-                }
-
-        if queries != {}:
-            if args.api:
-                responses = generate_response_api(model_name, prompt_template, queries)
-            else:
-                vllm_model = init_vllm_model(model_name, args.model_local_path)
-                responses = generate_response_vllm(vllm_model, model_name, prompt_template, queries)
-                delete_vllm_model(vllm_model)
-
-            for (problem_id, submission_id), response in responses.items():
-                if problem_id not in response_data:
-                    response_data[problem_id] = {}
-                response_data[problem_id][submission_id] = response
-
-            json.dump(response_data, open(response_path, "w", encoding="utf-8"), indent=4, ensure_ascii=False)            
-            
-        print(f"Generating process of task2 completed.")
-
-        print(f"=========Extracting {model_name} for task2=========\n")
-
-        test_path = os.path.join(task_dir, "test.json")
-
-        if os.path.exists(test_path):
-            test_data = json.load(open(test_path, "r", encoding="utf-8"))
-        else:
-            test_data = {}
-
-        queries = {}
-        for problem_id, submission_responses in response_data.items():
-            for submission_id, llm_response in submission_responses.items():
-                if problem_id in test_data and submission_id in test_data[problem_id]:
-                    continue
-                queries[(problem_id, submission_id)] = {
-                    "llm_response": llm_response
-                }
-
-        if queries != {}:
-            responses = generate_response_api(EXTRACT_MODEL, EXTRACT_PROMPT, queries)
-
-            for (problem_id, submission_id), response in responses.items():
-                if problem_id not in test_data:
-                    test_data[problem_id] = {}
-                test_data[problem_id][submission_id] = response
-
-            json.dump(test_data, open(test_path, "w", encoding="utf-8"), indent=4, ensure_ascii=False)
-
-        print(f"Extraction process of task2 completed.")
-
-    end_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-    end = time.time()
-    duration = end - start
-
-    save_time(start_time, end_time, duration, args)
+    asyncio.run(main())
